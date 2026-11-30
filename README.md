@@ -48,6 +48,13 @@ Outputs go to `runs/<run-name>/`: everything lgstab writes (`stabilized.mp4`,
 `sample_filtered_keypoints`; `stabilization.yaml` has a `detector_filter`
 section.
 
+## Colab
+
+[Open `notebooks/stabilize_colab.ipynb` in Colab](https://colab.research.google.com/github/hamimmahmud0/BDNFStab/blob/worktree-detector-filtered-stab/notebooks/stabilize_colab.ipynb).
+Pick a GPU runtime, add a Colab secret `HF_TOKEN` (write access) and run all
+cells. It clones this repo, downloads the video, runs `bdstab --crf 14` and
+syncs `runs/` to a private HF bucket.
+
 ## Kaggle
 
 `kernels/stabilize/` is the Kaggle launcher (staged runner, Telegram progress,
