@@ -82,7 +82,9 @@ STAGES = [
         [
             [
                 "bdstab",
-                f'bdstab -i {shlex.quote(VIDEO_PATH)} -r {RUN_NAME} --devices cuda:0 cuda:1 --crf {CONFIG["CRF"]}'
+                "DEVS=$(python3 -c \"import torch; print(' '.join(f'cuda:{i}' for i in range(torch.cuda.device_count())))\") && "
+                'echo "devices: $DEVS" && '
+                f'bdstab -i {shlex.quote(VIDEO_PATH)} -r {RUN_NAME} --devices $DEVS --crf {CONFIG["CRF"]}'
             ]
         ]
     ],
@@ -91,7 +93,7 @@ STAGES = [
         [
             [
                 "hf",
-                f'export HF_TOKEN={HF_TOKEN} && hf buckets create {DEST_BUCKET} --exist-ok && hf buckets sync runs/. hf://buckets/{DEST_BUCKET}'
+                f'export HF_TOKEN={HF_TOKEN} && hf buckets create {DEST_BUCKET} --private --exist-ok && hf buckets sync runs/. hf://buckets/{DEST_BUCKET}'
             ]
         ]
     ]
