@@ -152,8 +152,18 @@ class MovingObjectDetector:
             max_det
         )
         self.classes = classes
-        self.half = (
+        fp16 = (
             device.type == "cuda"
+        )
+        # ultralytics >= 8.4 replaced ``half`` by ``quantize`` (16 = fp16,
+        # 32 = fp32) and warns on every predict() call that still uses it;
+        # older versions only know ``half``.
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+
+        self.precision = (
+            {"quantize": 16 if fp16 else 32}
+            if "quantize" in DEFAULT_CFG_DICT
+            else {"half": fp16}
         )
 
     @property
@@ -221,9 +231,9 @@ class MovingObjectDetector:
                     self.device
                 ),
                 max_det=self.max_det,
-                half=self.half,
                 classes=self.classes,
                 verbose=False,
+                **self.precision,
             )
 
             for result, (x0, y0) in zip(
