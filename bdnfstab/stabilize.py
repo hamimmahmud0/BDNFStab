@@ -909,6 +909,37 @@ def validate_args(
 # FFmpeg raw-video writer
 # ============================================================================
 
+def constant_quality_args(
+    codec: str,
+    crf: int,
+) -> list[str]:
+    """
+    Constant-quality option for ``codec``.
+
+    ``-crf`` belongs to libx264/libx265/libvpx. NVENC encoders ignore it
+    (ffmpeg only prints "Codec AVOption crf ... has not been used for any
+    stream"), so the requested quality was silently dropped. NVENC uses
+    ``-rc vbr -cq N -b:v 0`` instead; ``crf=0`` keeps the encoder default.
+    """
+    if codec.endswith("_nvenc"):
+        if crf <= 0:
+            return []
+
+        return [
+            "-rc",
+            "vbr",
+            "-cq",
+            str(crf),
+            "-b:v",
+            "0",
+        ]
+
+    return [
+        "-crf",
+        str(crf),
+    ]
+
+
 class FFmpegRawWriter:
     def __init__(
         self,
@@ -970,8 +1001,10 @@ class FFmpegRawWriter:
         command += [
             "-c:v",
             codec,
-            "-crf",
-            str(crf),
+            *constant_quality_args(
+                codec,
+                crf,
+            ),
             "-preset",
             preset,
             "-pix_fmt",
