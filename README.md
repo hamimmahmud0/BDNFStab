@@ -51,9 +51,12 @@ section.
 ## Colab
 
 [Open `notebooks/stabilize_colab.ipynb` in Colab](https://colab.research.google.com/github/hamimmahmud0/BDNFStab/blob/worktree-detector-filtered-stab/notebooks/stabilize_colab.ipynb).
-Pick a GPU runtime, add a Colab secret `HF_TOKEN` (write access) and run all
-cells. It clones this repo, downloads the video, runs `bdstab --crf 14` and
-syncs `runs/` to a private HF bucket.
+Pick a GPU runtime, add a Colab secret `HF_TOKEN` (read access, only used to
+download the video) and run all cells. It clones this repo, downloads the video,
+runs `bdstab --crf 14` and shows the result in the notebook: the detector
+reference frame, the stabilization stats and a short side-by-side clip
+(original | stabilized). Nothing is uploaded; the full outputs stay in
+`/content/runs/<run>/` until the runtime is disconnected.
 
 ## Kaggle
 
