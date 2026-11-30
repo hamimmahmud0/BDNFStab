@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+KERNEL_ID=$(python3 <<'PY'
+import yaml
+
+with open("config.yaml", "r", encoding="utf-8") as f:
+    data = yaml.safe_load(f)
+
+print(data["ID"])
+PY
+)
+
+export KERNEL_ID
+
+echo "Kernel ID: $KERNEL_ID"
+
+TMP_DIR="/tmp/$KERNEL_ID-$(date +%Y%m%d-%H%M%S)"
+
+mkdir $TMP_DIR
+cp -a ./* $TMP_DIR
+cd $TMP_DIR
+
+if [[ -f config.py && -f main.py ]]; then
+    cat config.py main.py > push.py
+    echo "Built push.py from config.py + main.py"
+fi
+
+# -------------------------
+# Kaggle auth
+# -------------------------
+
+if [[ -f config.yaml ]]; then
+    eval "$(python3 - config.yaml <<'PY'
+import sys, yaml, shlex
+with open(sys.argv[1]) as f:
+    cfg = yaml.safe_load(f) or {}
+val = cfg.get("KAGGLE_API_TOKEN")
+if val:
+    print(f"export KAGGLE_API_TOKEN={shlex.quote(str(val))}")
+PY
+)"
+fi
+
+if [[ -n "${KAGGLE_API_TOKEN:-}" ]]; then
+    export KAGGLE_API_TOKEN
+    echo "Authenticating with KAGGLE_API_TOKEN"
+fi
+
+
+
+  
+pip install pyyaml
+python3<<'PY' 
+import pprint
+import sys
+
+import yaml
+
+src = "config.yaml"
+dst = "push.py"
+script = "main.py"
+
+with open(src, "r", encoding="utf-8") as f:
+    data = yaml.safe_load(f)
+
+
+with open(script, "r", encoding="utf-8") as f:
+    main = f.read()
+
+
+with open(dst, "w", encoding="utf-8") as f:
+    f.write("# Auto-generated from YAML. Do not edit.\n\n")
+    f.write("from __future__ import annotations\n")
+    f.write("CONFIG = ")
+    f.write(pprint.pformat(data, sort_dicts=False, width=100))
+    f.write("\n")
+    f.write(main)
+    f.close()
+
+PY
+
+
+python3<<'PY'
+
+import requests
+import yaml
+
+
+src = "config.yaml"
+
+with open(src, "r", encoding="utf-8") as f:
+    data = yaml.safe_load(f)
+
+
+token = data["KAGGLE_API_TOKEN"]
+
+response = requests.post(
+    "https://www.kaggle.com/api/v1/oauth2/introspect",
+    json={"token": token},
+)
+
+response.raise_for_status()
+kdata = response.json()
+
+kaggle_username = kdata.get("username")
+
+
+import json
+config = {
+    "id": f"{kaggle_username}/{data['ID']}",
+    "title": f"{data['TITLE']}",
+    "code_file": "push.py",
+    "language": "python",
+    "kernel_type": "script",
+    "is_private": True,
+    "enable_gpu": True,
+    "enable_internet": True,
+    "machine_shape": "NvidiaTeslaT4",
+    "dataset_sources": [],
+    "competition_sources": [],
+    "kernel_sources": [],
+    "model_sources": []
+}
+
+with open('kernel-metadata.json','w') as f:
+    json.dump(config,f)
+
+
+PY
+
+USERNAME=$(kaggle config view | awk -F': ' '/^- username:/ {print $2}')
+echo "kaggle user: $USERNAME"
+
+
+#{
+#    kaggle kernels delete $USERNAME/$KERNEL_ID -y 
+#} || {
+#    echo "Kernel delete failes"
+#}
+
+
+kaggle kernels push -p . 
+kaggle kernels logs -f $USERNAME/$KERNEL_ID 

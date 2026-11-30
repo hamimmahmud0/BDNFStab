@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-lgstab
+bdstab
 
 Fixed-reference stabilization for stationary nadir video using:
     SuperPoint + LightGlue + robust geometric registration.
@@ -42,12 +42,12 @@ This is useful for vehicle trajectory extraction.
 
 Examples
 --------
-lgstab \
+bdstab \
     -i assets/nadir.mp4 \
     -r intersection_01 \
     --devices cuda:0
 
-lgstab \
+bdstab \
     -i assets/nadir.mp4 \
     -r intersection_01 \
     -s 4 \
@@ -80,6 +80,13 @@ import yaml
 
 from lightglue import LightGlue, SuperPoint
 from lightglue.utils import rbd
+
+from .detector import (
+    DEFAULT_WEIGHTS,
+    MovingObjectDetector,
+    filter_features_by_mask,
+    polygons_to_mask,
+)
 
 
 # ============================================================================
@@ -659,6 +666,77 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Track trail thickness.",
+    )
+
+    # ----------------------------------------------------------------------
+    # Moving-object keypoint filter
+    # ----------------------------------------------------------------------
+    parser.add_argument(
+        "--detector-filter",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Drop SuperPoint keypoints that fall inside boxes found by the "
+            "YOLO OBB detector (reference and current frames) before matching."
+        ),
+    )
+    parser.add_argument(
+        "--detector",
+        type=Path,
+        default=DEFAULT_WEIGHTS,
+        help="YOLO OBB detector weights.",
+    )
+    parser.add_argument(
+        "--det-conf",
+        type=float,
+        default=0.25,
+        help="Detector confidence threshold.",
+    )
+    parser.add_argument(
+        "--det-imgsz",
+        type=int,
+        default=1024,
+        help="Detector network input size per tile.",
+    )
+    parser.add_argument(
+        "--det-tile",
+        type=int,
+        default=1024,
+        help="Detector tile size in original-resolution pixels.",
+    )
+    parser.add_argument(
+        "--det-overlap",
+        type=float,
+        default=0.25,
+        help="Detector tile overlap fraction.",
+    )
+    parser.add_argument(
+        "--det-nms",
+        type=float,
+        default=0.5,
+        help="Rotated-NMS threshold used to merge tile detections.",
+    )
+    parser.add_argument(
+        "--det-batch",
+        type=int,
+        default=8,
+        help="Detector tiles per forward pass.",
+    )
+    parser.add_argument(
+        "--det-margin",
+        type=float,
+        default=8.0,
+        help=(
+            "Grow every detected box by this many ORIGINAL-resolution pixels "
+            "before filtering keypoints."
+        ),
+    )
+    parser.add_argument(
+        "--det-classes",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Restrict filtering to these detector class ids (default: all).",
     )
 
     # ----------------------------------------------------------------------
@@ -1611,6 +1689,121 @@ def extract_features(
     return features
 
 
+def build_detector(
+    args: argparse.Namespace,
+    device: torch.device,
+) -> MovingObjectDetector | None:
+    if not args.detector_filter:
+        return None
+
+    return MovingObjectDetector(
+        weights=args.detector,
+        device=device,
+        conf=args.det_conf,
+        imgsz=args.det_imgsz,
+        tile=args.det_tile,
+        overlap=args.det_overlap,
+        nms_iou=args.det_nms,
+        batch=args.det_batch,
+        classes=args.det_classes,
+    )
+
+
+def extract_filtered_features(
+    extractor,
+    detector: MovingObjectDetector | None,
+    frame_full: np.ndarray,
+    frame_scaled: np.ndarray,
+    sx: float,
+    sy: float,
+    device: torch.device,
+    args: argparse.Namespace,
+):
+    """
+    SuperPoint features with moving-object keypoints removed.
+
+    The detector runs on the ORIGINAL-resolution frame; its polygons are mapped
+    into the inference-resolution frame (sx, sy) to mask the keypoints.
+
+    Returns (features, info) where info holds the detection polygons in
+    original pixels, the detection count and the number of removed keypoints.
+    """
+    features = extract_features(
+        extractor,
+        frame_scaled,
+        device,
+        args.pin_memory,
+    )
+
+    total = int(
+        features[
+            "keypoints"
+        ].shape[
+            1
+        ]
+    )
+
+    info = {
+        "polygons": np.empty(
+            (0, 4, 2),
+            dtype=np.float32,
+        ),
+        "confidences": np.empty(
+            0,
+            dtype=np.float32,
+        ),
+        "classes": np.empty(
+            0,
+            dtype=np.int32,
+        ),
+        "detections": 0,
+        "removed": 0,
+        "total": total,
+    }
+
+    if detector is None:
+        return (
+            features,
+            info,
+        )
+
+    polygons, confidences, classes = detector.detect(
+        frame_full
+    )
+
+    mask = polygons_to_mask(
+        polygons,
+        frame_scaled.shape[:2],
+        sx,
+        sy,
+        args.det_margin,
+    )
+
+    features, removed = filter_features_by_mask(
+        features,
+        mask,
+    )
+
+    info.update(
+        {
+            "polygons": polygons,
+            "confidences": confidences,
+            "classes": classes,
+            "detections": int(
+                len(polygons)
+            ),
+            "removed": int(
+                removed
+            ),
+        }
+    )
+
+    return (
+        features,
+        info,
+    )
+
+
 # ============================================================================
 # Pair registration
 # ============================================================================
@@ -1717,17 +1910,22 @@ def match_sample_to_reference(
     args: argparse.Namespace,
     width: int,
     height: int,
+    detector: MovingObjectDetector | None = None,
 ) -> dict:
     frame_scaled, sx, sy = resize_for_inference(
         frame,
         args.scale,
     )
 
-    current_features = extract_features(
+    current_features, detection_info = extract_filtered_features(
         extractor,
+        detector,
+        frame,
         frame_scaled,
+        sx,
+        sy,
         device,
-        args.pin_memory,
+        args,
     )
 
     with torch.inference_mode():
@@ -1786,6 +1984,15 @@ def match_sample_to_reference(
         ),
         "sx": sx,
         "sy": sy,
+        "detections": detection_info[
+            "detections"
+        ],
+        "filtered_keypoints": detection_info[
+            "removed"
+        ],
+        "detector_polygons": detection_info[
+            "polygons"
+        ],
     }
 
     if num_matches < args.min_matches:
@@ -2058,6 +2265,8 @@ def registration_result_to_record(
             ),
             "inlier_ratio": 1.0,
             "rms": 0.0,
+            "detections": 0,
+            "filtered_keypoints": 0,
             "worker_id": int(
                 worker_id
             ),
@@ -2116,6 +2325,18 @@ def registration_result_to_record(
                 "rms"
             ]
         ),
+        "detections": int(
+            result.get(
+                "detections",
+                0,
+            )
+        ),
+        "filtered_keypoints": int(
+            result.get(
+                "filtered_keypoints",
+                0,
+            )
+        ),
         "worker_id": int(
             worker_id
         ),
@@ -2144,7 +2365,10 @@ class RegistrationWorker(
         result_queue: queue.Queue,
         status_queue: queue.Queue,
         stop_event: threading.Event,
+        reference_full: np.ndarray,
         reference_scaled: np.ndarray,
+        reference_sx: float,
+        reference_sy: float,
         args: argparse.Namespace,
         width: int,
         height: int,
@@ -2166,7 +2390,14 @@ class RegistrationWorker(
         self.result_queue = result_queue
         self.status_queue = status_queue
         self.stop_event = stop_event
+        self.reference_full = reference_full
         self.reference_scaled = reference_scaled
+        self.reference_sx = float(
+            reference_sx
+        )
+        self.reference_sy = float(
+            reference_sy
+        )
         self.args = args
         self.width = int(
             width
@@ -2198,11 +2429,22 @@ class RegistrationWorker(
                 self.device,
             )
 
-            reference_features = extract_features(
-                extractor,
-                self.reference_scaled,
+            # One detector per worker: YOLO instances are not shared
+            # across threads.
+            detector = build_detector(
+                self.args,
                 self.device,
-                self.args.pin_memory,
+            )
+
+            reference_features, reference_info = extract_filtered_features(
+                extractor,
+                detector,
+                self.reference_full,
+                self.reference_scaled,
+                self.reference_sx,
+                self.reference_sy,
+                self.device,
+                self.args,
             )
 
             reference_unbatched = rbd(
@@ -2223,6 +2465,18 @@ class RegistrationWorker(
                     "worker_id": self.worker_id,
                     "device": device_string,
                     "reference_keypoints": reference_keypoint_count,
+                    "reference_keypoints_before_filter": reference_info[
+                        "total"
+                    ],
+                    "reference_detections": reference_info[
+                        "detections"
+                    ],
+                    "reference_polygons": reference_info[
+                        "polygons"
+                    ],
+                    "reference_classes": reference_info[
+                        "classes"
+                    ],
                 }
             )
 
@@ -2249,6 +2503,7 @@ class RegistrationWorker(
                         args=self.args,
                         width=self.width,
                         height=self.height,
+                        detector=detector,
                     )
 
                     self.result_queue.put(
@@ -2306,7 +2561,10 @@ class RegistrationWorker(
 def start_registration_workers(
     devices: list[torch.device],
     args: argparse.Namespace,
+    reference_full: np.ndarray,
     reference_scaled: np.ndarray,
+    reference_sx: float,
+    reference_sy: float,
     width: int,
     height: int,
 ):
@@ -2342,7 +2600,10 @@ def start_registration_workers(
                 result_queue=result_queue,
                 status_queue=status_queue,
                 stop_event=stop_event,
+                reference_full=reference_full,
                 reference_scaled=reference_scaled,
+                reference_sx=reference_sx,
+                reference_sy=reference_sy,
                 args=args,
                 width=width,
                 height=height,
@@ -4100,7 +4361,10 @@ def run(args: argparse.Namespace) -> int:
     ) = start_registration_workers(
         devices=devices,
         args=args,
+        reference_full=reference_frame,
         reference_scaled=reference_scaled,
+        reference_sx=reference_sx,
+        reference_sy=reference_sy,
         width=width,
         height=height,
     )
@@ -4122,6 +4386,50 @@ def run(args: argparse.Namespace) -> int:
             f"{info['device']} "
             f"(reference keypoints="
             f"{info['reference_keypoints']})"
+        )
+
+    first_ready = worker_ready[
+        min(
+            worker_ready
+        )
+    ]
+
+    if args.detector_filter:
+        print(
+            "Detector filter:",
+            f"{first_ready['reference_detections']} reference detections, "
+            f"{first_ready['reference_keypoints_before_filter']} -> "
+            f"{first_ready['reference_keypoints']} reference keypoints",
+        )
+
+        overlay = reference_frame.copy()
+
+        for polygon in first_ready[
+            "reference_polygons"
+        ]:
+            cv2.polylines(
+                overlay,
+                [
+                    np.round(
+                        polygon
+                    ).astype(
+                        np.int32
+                    )
+                ],
+                True,
+                ERROR_RED,
+                max(
+                    2,
+                    width // 1000,
+                ),
+            )
+
+        cv2.imwrite(
+            str(
+                run_dir
+                / "detector_reference.png"
+            ),
+            overlay,
         )
 
     print()
@@ -4675,6 +4983,28 @@ def run(args: argparse.Namespace) -> int:
         dtype=np.str_,
     )
 
+    sample_detections = np.asarray(
+        [
+            item.get(
+                "detections",
+                0,
+            )
+            for item in sample_records
+        ],
+        dtype=np.int32,
+    )
+
+    sample_filtered_keypoints = np.asarray(
+        [
+            item.get(
+                "filtered_keypoints",
+                0,
+            )
+            for item in sample_records
+        ],
+        dtype=np.int32,
+    )
+
     failed_samples = int(
         (
             ~sample_valid
@@ -5111,6 +5441,8 @@ def run(args: argparse.Namespace) -> int:
         sample_reasons=sample_reasons,
         sample_worker_ids=sample_worker_ids,
         sample_worker_devices=sample_worker_devices,
+        sample_detections=sample_detections,
+        sample_filtered_keypoints=sample_filtered_keypoints,
         width=np.int32(
             width
         ),
@@ -5211,6 +5543,34 @@ def run(args: argparse.Namespace) -> int:
             "ordered_result_commit": True,
             "one_model_pair_per_worker": True,
             "one_reference_feature_copy_per_worker": True,
+        },
+        "detector_filter": {
+            "enabled": bool(
+                args.detector_filter
+            ),
+            "weights": str(
+                args.detector
+            ),
+            "conf": float(
+                args.det_conf
+            ),
+            "margin_px": float(
+                args.det_margin
+            ),
+            "tile": int(
+                args.det_tile
+            ),
+            "reference_detections": int(
+                first_ready[
+                    "reference_detections"
+                ]
+            ),
+            "mean_detections_per_sample": float(
+                sample_detections.mean()
+            ),
+            "mean_filtered_keypoints_per_sample": float(
+                sample_filtered_keypoints.mean()
+            ),
         },
         "superpoint": {
             "max_keypoints": int(

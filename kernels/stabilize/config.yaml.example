@@ -1,0 +1,15 @@
+ID: bdnfstab
+TITLE: "bdnfstab"
+HF_TOKEN: "hf_..."
+KAGGLE_API_TOKEN: "KGAT_..."
+DEST_BUCKET: DRINF_stabilized_crf14
+# Optional Telegram progress messages; remove both lines to disable.
+BOT_TOKEN: "123456:ABC..."
+CHAT_ID: "123456789"
+CRF: 14
+# Repo and branch cloned inside the kernel.
+REPO: "https://github.com/hamimmahmud0/BDNFStab.git"
+BRANCH: "master"
+# Dataset repo + path inside it, downloaded with `hf download`.
+VIDEO_REPO: "hamimmahmud0/DRINF"
+VIDEO_PATH: "Nadirs/Doyel Chattor/Sep 3, 2026/DJI_0403_merged.mp4"
