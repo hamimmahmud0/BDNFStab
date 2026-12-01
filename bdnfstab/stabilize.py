@@ -536,10 +536,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--crf",
         type=int,
-        default=14,
+        default=16,
         help=(
             "Stabilized video constant quality (libx264/libx265 -crf, NVENC "
-            "-cq; lower = better, 0 = best)."
+            "-cq; lower = better, 0 = best). The default 16 gives about the "
+            "bitrate of the 100 Mbps DJI 4K source with hevc_nvenc "
+            "(14 ~ +20%%, 18 ~ -30%%)."
         ),
     )
     parser.add_argument(
