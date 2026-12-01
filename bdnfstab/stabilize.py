@@ -62,12 +62,15 @@ bdstab \
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import queue
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from collections import deque
 from collections.abc import Sequence
@@ -78,8 +81,13 @@ import numpy as np
 import torch
 import yaml
 
-from lightglue import LightGlue, SuperPoint
-from lightglue.utils import rbd
+# lightglue is only needed for the GPU registration stage. The CPU render stage
+# (--stage render) must run on a machine that does not have it.
+try:
+    from lightglue import LightGlue, SuperPoint
+    from lightglue.utils import rbd
+except ImportError:  # pragma: no cover
+    LightGlue = SuperPoint = rbd = None
 
 from .detector import (
     DEFAULT_WEIGHTS,
@@ -528,13 +536,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--crf",
         type=int,
-        default=0,
-        help="Stabilized video CRF.",
+        default=14,
+        help=(
+            "Stabilized video constant quality (libx264/libx265 -crf, NVENC "
+            "-cq; lower = better, 0 = best)."
+        ),
     )
     parser.add_argument(
         "--preset",
-        default="medium",
-        help="Stabilized video encoder preset.",
+        default=None,
+        help=(
+            "Stabilized video encoder preset. Default: p7 (slowest/best) for "
+            "NVENC encoders, medium otherwise."
+        ),
     )
     parser.add_argument(
         "--pixel-format",
@@ -761,6 +775,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print progress every N frames. 0 disables.",
     )
 
+    # ----------------------------------------------------------------------
+    # Staged execution: GPU registration (pass 1) / CPU rendering (pass 2)
+    # ----------------------------------------------------------------------
+    parser.add_argument(
+        "--stage",
+        choices=("all", "register", "render"),
+        default="all",
+        help=(
+            "all: both passes on this machine (default). "
+            "register: GPU pass 1 only, writes registration.npz/.json (the "
+            "hand-off). render: CPU pass 2 only, reads the hand-off; needs no "
+            "GPU and no lightglue."
+        ),
+    )
+    parser.add_argument(
+        "--handoff",
+        default=None,
+        help=(
+            "Where the hand-off files are exchanged between the stages: a "
+            "directory, or a Hugging Face bucket URI "
+            "hf://buckets/<user>/<bucket>[/<prefix>] (files go to "
+            "<uri>/<run-name>/registration.npz + registration.json). "
+            "Default: <runs-dir>/<run-name>/."
+        ),
+    )
+    parser.add_argument(
+        "--handoff-wait",
+        type=float,
+        default=0.0,
+        help=(
+            "--stage render: wait up to this many seconds for the hand-off to "
+            "appear (the registration.json is uploaded last, so seeing it "
+            "means the upload is complete). 0 = fail immediately if missing."
+        ),
+    )
+
+
     return parser
 
 
@@ -903,11 +954,26 @@ def validate_args(
         parser.error("--preview-scale must be > 0.")
     if args.progress_every < 0:
         parser.error("--progress-every must be >= 0.")
+    if args.handoff_wait < 0:
+        parser.error("--handoff-wait must be >= 0.")
+    if (
+        args.handoff is not None
+        and str(args.handoff).startswith("hf://")
+        and not str(args.handoff).startswith("hf://buckets/")
+    ):
+        parser.error("--handoff hf:// locations must be buckets: hf://buckets/<user>/<bucket>[/<prefix>].")
+
 
 
 # ============================================================================
 # FFmpeg raw-video writer
 # ============================================================================
+
+# NVENC's constant-quality mode only honors -cq when a -maxrate is set. With
+# -b:v 0 and no -maxrate it silently falls back to a ~20 Mbps cap whatever the
+# -cq value, so this cap must sit above any bitrate -cq can ask for.
+NVENC_MAX_BITRATE = "400M"
+
 
 def constant_quality_args(
     codec: str,
@@ -919,19 +985,33 @@ def constant_quality_args(
     ``-crf`` belongs to libx264/libx265/libvpx. NVENC encoders ignore it
     (ffmpeg only prints "Codec AVOption crf ... has not been used for any
     stream"), so the requested quality was silently dropped. NVENC uses
-    ``-rc vbr -cq N -b:v 0`` instead; ``crf=0`` keeps the encoder default.
+    ``-rc vbr -cq N -b:v 0`` instead.
+
+    Without a constant-quality target NVENC falls back to its default bitrate
+    of about 2 Mbps, which turns a 100 Mbps 4K source into a smeared 256 MB
+    file. So ``crf <= 0`` (x265: lossless) maps to the best NVENC quality
+    (``-cq 1``) rather than to "encoder default", and the encoder is also
+    given its quality-oriented tools (two-pass full-resolution, spatial adaptive
+    quantization and look-ahead; temporal AQ is not supported for HEVC).
     """
     if codec.endswith("_nvenc"):
-        if crf <= 0:
-            return []
-
         return [
             "-rc",
             "vbr",
             "-cq",
-            str(crf),
+            str(max(1, crf)),
             "-b:v",
             "0",
+            "-maxrate",
+            NVENC_MAX_BITRATE,
+            "-tune",
+            "hq",
+            "-multipass",
+            "fullres",
+            "-spatial-aq",
+            "1",
+            "-rc-lookahead",
+            "32",
         ]
 
     return [
@@ -950,7 +1030,7 @@ class FFmpegRawWriter:
         fps: float,
         codec: str,
         crf: int,
-        preset: str,
+        preset: str | None,
         pixel_format: str,
         loglevel: str,
         source_audio: Path | None = None,
@@ -1006,7 +1086,15 @@ class FFmpegRawWriter:
                 crf,
             ),
             "-preset",
-            preset,
+            (
+                preset
+                if preset is not None
+                else (
+                    "p7"
+                    if codec.endswith("_nvenc")
+                    else "medium"
+                )
+            ),
             "-pix_fmt",
             pixel_format,
         ]
@@ -1656,6 +1744,12 @@ def build_models(
     args: argparse.Namespace,
     device: torch.device,
 ):
+    if SuperPoint is None:
+        raise RuntimeError(
+            "lightglue is not installed. It is required for --stage all/register "
+            "(pip install the LightGlue fork listed in pyproject.toml)."
+        )
+
     extractor = (
         SuperPoint(
             max_num_keypoints=args.max_keypoints,
@@ -4218,6 +4312,446 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run(args)
 
 
+# ============================================================================
+# Staged execution: GPU registration (pass 1) -> hand-off -> CPU render (pass 2)
+# ============================================================================
+
+HANDOFF_VERSION = 1
+HANDOFF_NPZ = "registration.npz"
+HANDOFF_JSON = "registration.json"
+
+# Options that belong to the render stage. Every other option describes how the
+# registration was made and is restored from the hand-off in --stage render, so
+# the saved metadata (and the per-frame transforms) stay consistent with it.
+RENDER_STAGE_ARGS = frozenset(
+    {
+        "stage",
+        "handoff",
+        "handoff_wait",
+        "input",
+        "run_name",
+        "runs_dir",
+        "output",
+        "transforms_file",
+        "metadata_file",
+        "diagnostic_output",
+        "tracks_output",
+        "smooth",
+        "border_mode",
+        "crop_mask_scale",
+        "crop_safety",
+        "crop_resize_original",
+        "ffmpeg",
+        "ffmpeg_loglevel",
+        "codec",
+        "crf",
+        "preset",
+        "pixel_format",
+        "audio_codec",
+        "audio_bitrate",
+        "preview",
+        "preview_scale",
+        "progress_every",
+    }
+)
+
+# Registration options that change what the saved transforms mean.
+GEOMETRY_ARGS = (
+    "reference_frame",
+    "step",
+    "scale",
+    "motion_model",
+)
+
+SAMPLE_ARRAYS = (
+    "sample_indices",
+    "sample_valid",
+    "sample_transforms",
+    "sample_matches",
+    "sample_inliers",
+    "sample_inlier_ratio",
+    "sample_rms",
+    "sample_reasons",
+    "sample_worker_ids",
+    "sample_worker_devices",
+    "sample_detections",
+    "sample_filtered_keypoints",
+)
+
+
+def _json_safe(value):
+    if isinstance(value, Path):
+        return str(value)
+
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+
+    return str(value)
+
+
+def is_bucket_uri(text) -> bool:
+    return str(text).startswith("hf://buckets/")
+
+
+def hf_executable() -> str:
+    exe = shutil.which("hf") or shutil.which("huggingface-cli")
+
+    if exe is None:
+        raise RuntimeError(
+            "The Hugging Face CLI ('hf') is required for hf://buckets/... "
+            "hand-off locations: pip install -U huggingface_hub"
+        )
+
+    return exe
+
+
+def bucket_copy(
+    src: str,
+    dst: str,
+    *,
+    check: bool = True,
+) -> bool:
+    """Copy one file to/from a bucket with `hf buckets cp`. Returns success."""
+    result = subprocess.run(
+        [
+            hf_executable(),
+            "buckets",
+            "cp",
+            str(src),
+            str(dst),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0 and check:
+        raise RuntimeError(
+            f"hf buckets cp {src} {dst} failed:\n"
+            f"{result.stdout}{result.stderr}"
+        )
+
+    return result.returncode == 0
+
+
+def ensure_bucket(uri: str) -> None:
+    """Create the (private) bucket behind hf://buckets/<user>/<bucket>[/...] if it does not exist."""
+    parts = str(uri)[len("hf://buckets/"):].split("/")
+
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Not a bucket URI: {uri}")
+
+    result = subprocess.run(
+        [
+            hf_executable(),
+            "buckets",
+            "create",
+            f"{parts[0]}/{parts[1]}",
+            "--private",
+            "--exist-ok",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Could not create/open bucket {parts[0]}/{parts[1]}:\n"
+            f"{result.stdout}{result.stderr}"
+        )
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def handoff_location(
+    args: argparse.Namespace,
+    run_dir: Path,
+) -> tuple[Path, str | None]:
+    """-> (local directory holding the files, remote bucket prefix or None)."""
+    if args.handoff is None:
+        return run_dir, None
+
+    if is_bucket_uri(args.handoff):
+        return (
+            run_dir / "handoff",
+            str(args.handoff).rstrip("/") + "/" + args.run_name,
+        )
+
+    return Path(args.handoff), None
+
+
+def save_handoff(
+    args: argparse.Namespace,
+    run_dir: Path,
+    *,
+    metadata: dict,
+    devices,
+    num_frames: int,
+    failed_samples: int,
+    valid_samples: int,
+    gap: int,
+    total_workers: int,
+    first_ready: dict,
+    reference_keypoint_count: int,
+    **arrays,
+) -> int:
+    """
+    End of --stage register: write registration.npz (sampled absolute
+    transforms + diagnostics) and registration.json (everything else that the
+    render stage needs to stay consistent). With a bucket --handoff the npz is
+    uploaded first and the json last: the json is the READY marker.
+    """
+    local_dir, remote_base = handoff_location(
+        args,
+        run_dir,
+    )
+    local_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    npz_path = local_dir / HANDOFF_NPZ
+    json_path = local_dir / HANDOFF_JSON
+
+    missing = [name for name in SAMPLE_ARRAYS if name not in arrays]
+
+    if missing:
+        raise RuntimeError(f"save_handoff: missing arrays {missing}")
+
+    np.savez_compressed(
+        npz_path,
+        **{name: arrays[name] for name in SAMPLE_ARRAYS},
+    )
+
+    info = {
+        "version": HANDOFF_VERSION,
+        "run_name": args.run_name,
+        "created_unix": time.time(),
+        "input": {
+            "file_name": Path(args.input).name,
+            "size_bytes": int(Path(args.input).stat().st_size),
+            "width": int(metadata["width"]),
+            "height": int(metadata["height"]),
+            "fps": float(metadata["fps"]),
+            "reported_frames": int(metadata["reported_frames"]),
+            "decoded_frames": int(num_frames),
+        },
+        "devices": [str(device) for device in devices],
+        "total_workers": int(total_workers),
+        "first_ready": {
+            "reference_detections": int(first_ready["reference_detections"]),
+        },
+        "reference_keypoint_count": int(reference_keypoint_count),
+        "valid_samples": int(valid_samples),
+        "failed_samples": int(failed_samples),
+        "max_anchor_gap": int(gap),
+        "npz_sha256": file_sha256(npz_path),
+        "npz_bytes": int(npz_path.stat().st_size),
+        "args": _json_safe(vars(args)),
+    }
+    json_path.write_text(
+        json.dumps(
+            info,
+            indent=2,
+        )
+    )
+
+    print()
+    print("=" * 78)
+    print("GPU STAGE COMPLETE (--stage register)")
+    print("=" * 78)
+    print("Decoded frames:", num_frames)
+    print("Direct-reference samples:", len(arrays["sample_indices"]))
+    print("Hand-off files:", npz_path, "+", json_path)
+
+    if remote_base is not None:
+        print("Uploading hand-off to", remote_base, "...")
+        ensure_bucket(remote_base)
+        bucket_copy(
+            str(npz_path),
+            remote_base + "/" + HANDOFF_NPZ,
+        )
+        bucket_copy(
+            str(json_path),
+            remote_base + "/" + HANDOFF_JSON,
+        )
+        print(
+            "Uploaded. Render on the CPU machine with:\n"
+            f"  bdstab --stage render -i <local copy of {Path(args.input).name}> "
+            f"-r {args.run_name} --handoff {args.handoff} --handoff-wait 3600 "
+            "--codec libx265 --crf 14"
+        )
+
+    print("=" * 78)
+
+    return 0
+
+
+def load_handoff(
+    args: argparse.Namespace,
+    run_dir: Path,
+    metadata: dict,
+) -> dict:
+    """
+    Start of --stage render: fetch (bucket) / read the hand-off, check that it
+    belongs to the local input video, restore the registration-stage options
+    and return the state that _finish() needs.
+    """
+    local_dir, remote_base = handoff_location(
+        args,
+        run_dir,
+    )
+    local_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    json_path = local_dir / HANDOFF_JSON
+    npz_path = local_dir / HANDOFF_NPZ
+    deadline = time.monotonic() + args.handoff_wait
+    announced = False
+
+    while True:
+        if remote_base is not None:
+            ready = bucket_copy(
+                remote_base + "/" + HANDOFF_JSON,
+                str(json_path),
+                check=False,
+            )
+        else:
+            ready = json_path.is_file() and npz_path.is_file()
+
+        if ready:
+            break
+
+        if time.monotonic() >= deadline:
+            raise FileNotFoundError(
+                "Hand-off not found: "
+                f"{(remote_base or str(local_dir)) + '/' + HANDOFF_JSON}. "
+                "Run --stage register first, or use --handoff-wait SECONDS."
+            )
+
+        if not announced:
+            print(
+                "Waiting for the hand-off at",
+                remote_base or local_dir,
+                "...",
+            )
+            announced = True
+
+        time.sleep(20)
+
+    info = json.loads(json_path.read_text())
+
+    if info.get("version") != HANDOFF_VERSION:
+        raise RuntimeError(
+            f"Unsupported hand-off version {info.get('version')} "
+            f"(expected {HANDOFF_VERSION})."
+        )
+
+    if remote_base is not None:
+        bucket_copy(
+            remote_base + "/" + HANDOFF_NPZ,
+            str(npz_path),
+        )
+
+    if file_sha256(npz_path) != info["npz_sha256"]:
+        raise RuntimeError(
+            f"{npz_path} does not match its checksum in {json_path} "
+            "(incomplete or mixed-up upload)."
+        )
+
+    # The registration belongs to one specific video file.
+    saved = info["input"]
+    mismatches = []
+
+    for key in ("width", "height", "reported_frames"):
+        if int(saved[key]) != int(metadata[key]):
+            mismatches.append(f"{key}: hand-off {saved[key]} vs local {metadata[key]}")
+
+    if abs(float(saved["fps"]) - float(metadata["fps"])) > 1e-3:
+        mismatches.append(f"fps: hand-off {saved['fps']} vs local {metadata['fps']}")
+
+    local_size = Path(args.input).stat().st_size
+
+    if int(saved["size_bytes"]) != local_size:
+        mismatches.append(
+            f"file size: hand-off {saved['size_bytes']} vs local {local_size}"
+        )
+
+    if mismatches:
+        raise RuntimeError(
+            "The local input video is not the one that was registered "
+            f"({saved['file_name']}): " + "; ".join(mismatches)
+        )
+
+    # Restore the registration-stage options (render-stage ones stay as typed).
+    changed = []
+
+    for key, value in info["args"].items():
+        if key in RENDER_STAGE_ARGS or not hasattr(args, key):
+            continue
+
+        current = getattr(args, key)
+
+        if _json_safe(current) != value:
+            if key in GEOMETRY_ARGS:
+                changed.append(f"{key}: {current} -> {value}")
+
+            setattr(args, key, value)
+
+    # The diagnostic / track videos are written during registration only.
+    args.diagnostic = False
+    args.tracks = False
+
+    print("=" * 78)
+    print("CPU STAGE (--stage render)")
+    print("=" * 78)
+    print("Hand-off:", remote_base or local_dir)
+    print("Registered on:", ", ".join(info["devices"]) or "n/a")
+    print("Decoded frames (registration):", saved["decoded_frames"])
+
+    if changed:
+        print(
+            "Using the registration-stage values for: "
+            + "; ".join(changed)
+        )
+
+    print()
+
+    data = np.load(
+        npz_path,
+        allow_pickle=False,
+    )
+
+    state = {name: data[name] for name in SAMPLE_ARRAYS}
+    state.update(
+        num_frames=int(saved["decoded_frames"]),
+        failed_samples=int(info["failed_samples"]),
+        valid_samples=int(info["valid_samples"]),
+        gap=int(info["max_anchor_gap"]),
+        total_workers=int(info["total_workers"]),
+        first_ready=dict(info["first_ready"]),
+        reference_keypoint_count=int(info["reference_keypoint_count"]),
+        devices=[torch.device(name) for name in info["devices"]],
+    )
+
+    return state
+
+
 def run(args: argparse.Namespace) -> int:
     """Run stabilization with an already parsed and validated namespace."""
 
@@ -4287,8 +4821,9 @@ def run(args: argparse.Namespace) -> int:
         args.matmul_precision
     )
 
-    devices = resolve_devices(
-        args.devices
+    devices = (
+        [] if args.stage == "render"
+        else resolve_devices(args.devices)
     )
 
     metadata = get_video_metadata(
@@ -4315,6 +4850,28 @@ def run(args: argparse.Namespace) -> int:
             f"Reference frame {args.reference_frame} is outside "
             f"reported frame count {reported_frames}."
         )
+
+    if args.stage == "render":
+        state = load_handoff(
+            args,
+            run_dir,
+            metadata,
+        )
+
+        return _finish(
+            args,
+            ffmpeg=ffmpeg,
+            fps=fps,
+            height=height,
+            width=width,
+            diagnostic_path=diagnostic_path,
+            metadata_path=metadata_path,
+            output_path=output_path,
+            tracks_path=tracks_path,
+            transforms_path=transforms_path,
+            **state,
+        )
+
 
     print("=" * 78)
     print("FIXED-REFERENCE NADIR VIDEO STABILIZATION")
@@ -5115,6 +5672,112 @@ def run(args: argparse.Namespace) -> int:
         )
 
     # ----------------------------------------------------------------------
+    # End of the GPU stage. --stage register stops here and writes the
+    # hand-off; --stage all continues on this machine.
+    # ----------------------------------------------------------------------
+    if args.stage == "register":
+        return save_handoff(
+            args,
+            run_dir,
+            metadata=metadata,
+            devices=devices,
+            sample_indices=sample_indices,
+            sample_valid=sample_valid,
+            sample_transforms=sample_transforms,
+            sample_matches=sample_matches,
+            sample_inliers=sample_inliers,
+            sample_inlier_ratio=sample_inlier_ratio,
+            sample_rms=sample_rms,
+            sample_reasons=sample_reasons,
+            sample_worker_ids=sample_worker_ids,
+            sample_worker_devices=sample_worker_devices,
+            sample_detections=sample_detections,
+            sample_filtered_keypoints=sample_filtered_keypoints,
+            num_frames=num_frames,
+            failed_samples=failed_samples,
+            valid_samples=valid_samples,
+            gap=gap,
+            total_workers=len(workers),
+            first_ready=first_ready,
+            reference_keypoint_count=reference_keypoint_count,
+        )
+
+    return _finish(
+        args,
+        ffmpeg=ffmpeg,
+        fps=fps,
+        height=height,
+        width=width,
+        devices=devices,
+        diagnostic_path=diagnostic_path,
+        metadata_path=metadata_path,
+        output_path=output_path,
+        tracks_path=tracks_path,
+        transforms_path=transforms_path,
+        sample_indices=sample_indices,
+        sample_valid=sample_valid,
+        sample_transforms=sample_transforms,
+        sample_matches=sample_matches,
+        sample_inliers=sample_inliers,
+        sample_inlier_ratio=sample_inlier_ratio,
+        sample_rms=sample_rms,
+        sample_reasons=sample_reasons,
+        sample_worker_ids=sample_worker_ids,
+        sample_worker_devices=sample_worker_devices,
+        sample_detections=sample_detections,
+        sample_filtered_keypoints=sample_filtered_keypoints,
+        num_frames=num_frames,
+        failed_samples=failed_samples,
+        valid_samples=valid_samples,
+        gap=gap,
+        total_workers=len(workers),
+        first_ready=first_ready,
+        reference_keypoint_count=reference_keypoint_count,
+    )
+
+
+
+def _finish(
+    args: argparse.Namespace,
+    *,
+    devices,
+    diagnostic_path,
+    failed_samples,
+    ffmpeg,
+    first_ready,
+    fps,
+    gap,
+    height,
+    metadata_path,
+    num_frames,
+    output_path,
+    reference_keypoint_count,
+    sample_detections,
+    sample_filtered_keypoints,
+    sample_indices,
+    sample_inlier_ratio,
+    sample_inliers,
+    sample_matches,
+    sample_reasons,
+    sample_rms,
+    sample_transforms,
+    sample_valid,
+    sample_worker_devices,
+    sample_worker_ids,
+    total_workers,
+    tracks_path,
+    transforms_path,
+    valid_samples,
+    width,
+) -> int:
+    """
+    Everything after pass 1: expand the sampled absolute transforms to every
+    frame, compute the crop, render the stabilized video (pass 2) and write the
+    transform data / metadata. Shared by --stage all and --stage render.
+    """
+
+
+    # ----------------------------------------------------------------------
     # Expand absolute reference registration to every frame.
     # ----------------------------------------------------------------------
     print()
@@ -5562,9 +6225,7 @@ def run(args: argparse.Namespace) -> int:
                 args.gpu_workers
             ),
             "total_workers": int(
-                len(
-                    workers
-                )
+                total_workers
             ),
             "prefetch_per_worker": int(
                 args.prefetch
@@ -5797,9 +6458,7 @@ def run(args: argparse.Namespace) -> int:
     )
     print(
         "Inference workers:",
-        len(
-            workers
-        ),
+        total_workers,
     )
     print()
     print(

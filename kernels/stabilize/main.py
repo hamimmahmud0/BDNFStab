@@ -44,6 +44,63 @@ BRANCH = CONFIG.get("BRANCH", "master")
 
 #MAX_DIM = 3840 # 4k video
 
+# Optional test mode: instead of downloading the whole video, stream only
+# CLIP_SECONDS seconds (starting at CLIP_START) from the Hugging Face file.
+CLIP_SECONDS = CONFIG.get("CLIP_SECONDS")
+CLIP_START = CONFIG.get("CLIP_START", 60)
+UPLOAD = CONFIG.get("UPLOAD", True)
+
+if CLIP_SECONDS:
+    from urllib.parse import quote
+
+    INPUT_PATH = "clip.mp4"
+    RUN_NAME = f"clip{int(CLIP_SECONDS)}"
+    VIDEO_URL = (
+        f"https://huggingface.co/datasets/{VIDEO_REPO}/resolve/main/"
+        f"{quote(VIDEO_PATH)}"
+    )
+    DOWNLOAD_COMMAND = (
+        f"ffmpeg -v error -y -headers $'Authorization: Bearer {HF_TOKEN}\\r\\n' "
+        f"-ss {int(CLIP_START)} -t {int(CLIP_SECONDS)} -i {shlex.quote(VIDEO_URL)} "
+        f"-c copy {INPUT_PATH} && ls -la {INPUT_PATH}"
+    )
+else:
+    INPUT_PATH = VIDEO_PATH
+    DOWNLOAD_COMMAND = (
+        f"export HF_TOKEN={HF_TOKEN} && "
+        f"hf download {shlex.quote(VIDEO_REPO)} {shlex.quote(VIDEO_PATH)} "
+        f"--repo-type dataset --local-dir ."
+    )
+
+# Runs on the kernel GPU with the exact ffmpeg arguments bdstab uses. NVENC's
+# -cq is only honored with a -maxrate, and that is driver dependent, so verify
+# that a lower cq really gives a higher bitrate.
+ENCODER_CHECK = r'''
+import os, subprocess, sys
+from bdnfstab.stabilize import constant_quality_args
+
+src, seconds = sys.argv[1], 4
+rates = {}
+for q in (14, 18, 22):
+    out = f"enc_cq{q}.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-t", str(seconds), "-i", src, "-an",
+         "-c:v", "hevc_nvenc", *constant_quality_args("hevc_nvenc", q),
+         "-preset", "p7", "-pix_fmt", "yuv420p", out],
+        check=True,
+    )
+    rates[q] = os.path.getsize(out) * 8 / seconds / 1e6
+    print(f"cq={q}: {rates[q]:.1f} Mbps")
+assert rates[14] > rates[18] > rates[22], f"cq is not honored: {rates}"
+print("ENCODER CHECK OK: bitrate falls as cq rises")
+'''
+
+REPORT_COMMAND = (
+    f"for f in {INPUT_PATH} runs/{RUN_NAME}/stabilized.mp4; do "
+    'echo "$f: $(ffprobe -v error -show_entries format=bit_rate,size '
+    '-of csv=p=0 "$f") (bit_rate,size)"; done'
+)
+
 STAGES = [
     [
         "Prepare Environment",
@@ -70,10 +127,18 @@ STAGES = [
         "Download",
         [
             [
-                "hf",
-                f"export HF_TOKEN={HF_TOKEN} && "
-                f"hf download {shlex.quote(VIDEO_REPO)} {shlex.quote(VIDEO_PATH)} "
-                f"--repo-type dataset --local-dir ."
+                "download",
+                DOWNLOAD_COMMAND
+            ]
+        ],
+    ],
+    [
+        "Encoder check",
+        [
+            [
+                "encoder",
+                f"nvidia-smi -L; ffmpeg -version | head -1; "
+                f"python3 -c {shlex.quote(ENCODER_CHECK)} {shlex.quote(INPUT_PATH)}"
             ]
         ],
     ],
@@ -84,20 +149,33 @@ STAGES = [
                 "bdstab",
                 "DEVS=$(python3 -c \"import torch; print(' '.join(f'cuda:{i}' for i in range(torch.cuda.device_count())))\") && "
                 'echo "devices: $DEVS" && '
-                f'bdstab -i {shlex.quote(VIDEO_PATH)} -r {RUN_NAME} --devices $DEVS --crf {CONFIG["CRF"]}'
+                f'bdstab -i {shlex.quote(INPUT_PATH)} -r {RUN_NAME} --devices $DEVS --crf {CONFIG["CRF"]}'
             ]
         ]
     ],
     [
-        "Save to bucket",
+        "Report",
         [
             [
-                "hf",
-                f'export HF_TOKEN={HF_TOKEN} && hf buckets create {DEST_BUCKET} --private --exist-ok && hf buckets sync runs/. hf://buckets/{DEST_BUCKET}'
+                "report",
+                REPORT_COMMAND
             ]
         ]
-    ]
+    ],
 ]
+
+if UPLOAD:
+    STAGES.append(
+        [
+            "Save to bucket",
+            [
+                [
+                    "hf",
+                    f'export HF_TOKEN={HF_TOKEN} && hf buckets create {DEST_BUCKET} --private --exist-ok && hf buckets sync runs/. hf://buckets/{DEST_BUCKET}'
+                ]
+            ]
+        ]
+    )
 
 
 # Directory where logs will be written
