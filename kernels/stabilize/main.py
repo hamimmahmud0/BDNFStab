@@ -427,7 +427,7 @@ def run_stage(stage_index, stage_name, commands):
             f"        PID:     pending"
         )
         print(
-            f"        Command: {command}"
+            f"        Command: {command.replace(HF_TOKEN, '***')}"
         )
         print(
             f"        Log:     {log_path}"
