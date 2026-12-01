@@ -95,8 +95,42 @@ assert rates[14] > rates[18] > rates[22], f"cq is not honored: {rates}"
 print("ENCODER CHECK OK: bitrate falls as cq rises")
 '''
 
+DEVICES_SNIPPET = (
+    "DEVS=$(python3 -c \"import torch; print(' '.join(f'cuda:{i}' for i in "
+    "range(torch.cuda.device_count())))\") && "
+    'echo "devices: $DEVS" && '
+)
+
+# Optional CRF sweep: register once, then render the same motion data at each
+# CRF so the resulting bitrates can be compared with the source.
+CRF_SWEEP = CONFIG.get("CRF_SWEEP")
+
+if CRF_SWEEP:
+    BDSTAB_COMMAND = (
+        DEVICES_SNIPPET
+        + f"bdstab -i {shlex.quote(INPUT_PATH)} -r {RUN_NAME} --devices $DEVS "
+        "--stage register --no-diagnostic && "
+        + " && ".join(
+            f"bdstab -i {shlex.quote(INPUT_PATH)} -r {RUN_NAME} --stage render "
+            f"--crf {int(q)} --output runs/{RUN_NAME}/out_cq{int(q)}.mp4 "
+            "--no-diagnostic"
+            for q in CRF_SWEEP
+        )
+    )
+    REPORT_FILES = " ".join(
+        [INPUT_PATH]
+        + [f"runs/{RUN_NAME}/out_cq{int(q)}.mp4" for q in CRF_SWEEP]
+    )
+else:
+    BDSTAB_COMMAND = (
+        DEVICES_SNIPPET
+        + f'bdstab -i {shlex.quote(INPUT_PATH)} -r {RUN_NAME} --devices $DEVS '
+        f'--crf {CONFIG["CRF"]}'
+    )
+    REPORT_FILES = f"{INPUT_PATH} runs/{RUN_NAME}/stabilized.mp4"
+
 REPORT_COMMAND = (
-    f"for f in {INPUT_PATH} runs/{RUN_NAME}/stabilized.mp4; do "
+    f"for f in {REPORT_FILES}; do "
     'echo "$f: $(ffprobe -v error -show_entries format=bit_rate,size '
     '-of csv=p=0 "$f") (bit_rate,size)"; done'
 )
@@ -147,9 +181,7 @@ STAGES = [
         [
             [
                 "bdstab",
-                "DEVS=$(python3 -c \"import torch; print(' '.join(f'cuda:{i}' for i in range(torch.cuda.device_count())))\") && "
-                'echo "devices: $DEVS" && '
-                f'bdstab -i {shlex.quote(INPUT_PATH)} -r {RUN_NAME} --devices $DEVS --crf {CONFIG["CRF"]}'
+                BDSTAB_COMMAND
             ]
         ]
     ],
