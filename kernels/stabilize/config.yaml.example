@@ -13,3 +13,7 @@ BRANCH: "master"
 # Dataset repo + path inside it, downloaded with `hf download`.
 VIDEO_REPO: "hamimmahmud0/DRINF"
 VIDEO_PATH: "Nadirs/Doyel Chattor/Sep 3, 2026/DJI_0403_merged.mp4"
+# Test mode: stream only this slice of the video instead of the whole file.
+# CLIP_START: 60
+# CLIP_SECONDS: 30
+# UPLOAD: false   # skip the bucket upload
